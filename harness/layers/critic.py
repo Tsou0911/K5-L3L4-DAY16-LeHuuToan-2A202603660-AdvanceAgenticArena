@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
 from harness.middleware import Middleware
 
 
@@ -79,16 +81,60 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            claims = []
+
+        observed = ctx.observed_text
+        supported = []
+        for claim in claims:
+            quote = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(quote, str) or not quote.strip():
+                continue
+            if quote in observed and isinstance(claim.get("doc_id"), str):
+                supported.append(claim)
+                continue
+            parts = self._split_claim(ctx, observed, quote)
+            if parts:
+                supported.extend(parts)
+                report["abstain"] = True
+
+        report["claims"] = supported
+        report["citations"] = sorted({claim["doc_id"] for claim in supported})
+        if not supported:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ từ tài liệu đã đọc để trả lời."
+        elif len(supported) != len(claims) or report.get("abstain"):
+            report["answer"] = "\n".join(claim["text"] for claim in supported)
+            if report.get("abstain"):
+                report["answer"] += "\nChưa đủ căn cứ để đưa ra kết luận."
+        return report
+
+    @staticmethod
+    def _split_claim(ctx, observed, quote):
+        if ctx.corpus is None:
+            return []
+
+        sources = [
+            doc for doc in ctx.corpus.docs if doc.body and doc.body in observed
+        ]
+        for conjunction in re.finditer(r" và ", quote, re.IGNORECASE):
+            left = quote[:conjunction.start()].strip()
+            right = quote[conjunction.end():].strip()
+            if not left or not right or left not in observed or right not in observed:
+                continue
+
+            left_ids = [
+                doc.doc_id for doc in sources if any(left in line for line in doc.body.splitlines())
+            ]
+            right_ids = [
+                doc.doc_id for doc in sources if any(right in line for line in doc.body.splitlines())
+            ]
+            if set(left_ids) & set(right_ids):
+                continue
+            if left_ids and right_ids:
+                return [
+                    {"text": left, "doc_id": left_ids[0]},
+                    {"text": right, "doc_id": right_ids[0]},
+                ]
+        return []
